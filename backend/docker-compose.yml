@@ -1,0 +1,158 @@
+# Production stack. Run from the backend directory:
+#
+#   cp .env.example .env        # then fill in real values
+#   docker compose up -d --build
+#
+# Deployment orchestration lives in the backend repository; the dashboard is
+# built from ../frontend (or pulled as FRONTEND_IMAGE) and served by Nginx on
+# the same domain as the API.
+
+name: crawler
+
+x-app: &app
+  image: crawler-php:prod
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file:
+    - .env
+  restart: unless-stopped
+  volumes:
+    - storage_data:/var/www/html/storage
+  networks:
+    - crawler
+
+services:
+  app:
+    <<: *app
+    volumes:
+      - storage_data:/var/www/html/storage
+      - ./public:/var/www/html/public
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  horizon:
+    <<: *app
+    command: php artisan horizon
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  scheduler:
+    <<: *app
+    command: php artisan schedule:work
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./docker/prod/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./docker/prod/nginx/templates:/etc/nginx/templates:ro
+      - ./docker/prod/nginx/snippets:/etc/nginx/snippets:ro
+      - ./public:/var/www/html/public:ro
+      - letsencrypt:/etc/letsencrypt
+      - certbot_webroot:/var/www/certbot
+    # Reload every 6 hours so renewed certificates are picked up.
+    command: /bin/sh -c "while :; do sleep 6h & wait $${!}; nginx -s reload; done & exec nginx -g 'daemon off;'"
+    depends_on:
+      - app
+      - frontend
+    networks:
+      - crawler
+
+  frontend:
+    image: ${FRONTEND_IMAGE:-crawler-frontend:prod}
+    build:
+      context: ${FRONTEND_BUILD_CONTEXT:-../frontend}
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${APP_URL}
+        SESSION_COOKIE_NAME: ${SESSION_COOKIE:-crawler_session}
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+      NEXT_PUBLIC_API_URL: ${APP_URL}
+      API_INTERNAL_URL: http://nginx
+      APP_ORIGIN: ${APP_URL}
+      SESSION_COOKIE_NAME: ${SESSION_COOKIE:-crawler_session}
+    expose:
+      - "3000"
+    networks:
+      - crawler
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:-crawler}
+      POSTGRES_USER: ${DB_USERNAME:-crawler}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - crawler
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: >
+      sh -c 'pw="$$REDIS_PASSWORD"; [ "$$pw" = "null" ] && pw="";
+             if [ -n "$$pw" ]; then
+               exec redis-server --appendonly yes --requirepass "$$pw";
+             else
+               exec redis-server --appendonly yes;
+             fi'
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "pw=\"$$REDIS_PASSWORD\"; [ \"$$pw\" = \"null\" ] && pw=\"\"; if [ -n \"$$pw\" ]; then redis-cli -a \"$$pw\" ping; else redis-cli ping; fi"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - crawler
+
+  certbot:
+    image: certbot/certbot:latest
+    restart: unless-stopped
+    volumes:
+      - letsencrypt:/etc/letsencrypt
+      - certbot_webroot:/var/www/certbot
+    entrypoint: /bin/sh -c "trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot --quiet; sleep 12h & wait $${!}; done"
+    networks:
+      - crawler
+
+networks:
+  crawler:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  storage_data:
+  letsencrypt:
+  certbot_webroot:

@@ -1,0 +1,13 @@
+.git
+.env
+vendor
+node_modules
+storage/logs/*
+storage/app/private/*
+storage/app/public/*
+storage/framework/cache/*
+storage/framework/sessions/*
+storage/framework/views/*
+bootstrap/cache/*
+backups
+tests
